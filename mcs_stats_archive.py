@@ -42,6 +42,11 @@ if not SQL_SERVER or not SQL_USERNAME or not SQL_PASSWORD:
 POLL_INTERVAL = int(os.getenv('POLL_INTERVAL', '3600'))  # Default 3600 seconds (1 hour)
 print(f"Poll interval set to: {POLL_INTERVAL} seconds ({POLL_INTERVAL/60} minutes)")
 
+# === DATA RETENTION CONFIG ===
+RETENTION_DAYS = max(1, int(os.getenv('RETENTION_DAYS', '30')))  # Delete snapshots older than this
+CLEANUP_BATCH_SIZE = max(1, int(os.getenv('CLEANUP_BATCH_SIZE', '200')))
+print(f"Retention period set to: {RETENTION_DAYS} days")
+
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 
@@ -403,6 +408,68 @@ def insert_channel_snapshot(cursor, channel, capture_time):
     return snapshot_id
 
 
+def cleanup_old_data():
+    """
+    Delete snapshots older than RETENTION_DAYS.
+    Related receiver/network/component rows are removed by ON DELETE CASCADE.
+    FormatChangeLog is deleted first because those foreign keys do not cascade.
+    Batched deletes keep each transaction small so SQL Server stays usable.
+    """
+    print("=" * 80)
+    print(f"Cleanup: removing data older than {RETENTION_DAYS} days")
+    print("=" * 80)
+
+    cutoff = datetime.now() - timedelta(days=RETENTION_DAYS)
+    print(f"Deleting records with CaptureDateTime before {cutoff.strftime('%Y-%m-%d %H:%M:%S')}")
+
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    total_format_logs = 0
+    total_snapshots = 0
+
+    try:
+        while True:
+            cursor.execute(f"""
+                DELETE TOP ({CLEANUP_BATCH_SIZE}) FROM mcs_stats_FormatChangeLog
+                WHERE DetectedAt < ?
+                   OR SnapshotIDAfter IN (
+                       SELECT SnapshotID FROM mcs_stats_ChannelSnapshots
+                       WHERE CaptureDateTime < ?
+                   )
+                   OR SnapshotIDBefore IN (
+                       SELECT SnapshotID FROM mcs_stats_ChannelSnapshots
+                       WHERE CaptureDateTime < ?
+                   )
+            """, cutoff, cutoff, cutoff)
+            deleted = cursor.rowcount if cursor.rowcount and cursor.rowcount > 0 else 0
+            conn.commit()
+            if deleted == 0:
+                break
+            total_format_logs += deleted
+            print(f"  Removed {total_format_logs} format-change log rows so far...")
+
+        while True:
+            cursor.execute(f"""
+                DELETE TOP ({CLEANUP_BATCH_SIZE}) FROM mcs_stats_ChannelSnapshots
+                WHERE CaptureDateTime < ?
+            """, cutoff)
+            deleted = cursor.rowcount if cursor.rowcount and cursor.rowcount > 0 else 0
+            conn.commit()
+            if deleted == 0:
+                break
+            total_snapshots += deleted
+            print(f"  Removed {total_snapshots} snapshots so far...")
+    finally:
+        conn.close()
+
+    print("=" * 80)
+    print(
+        f"Cleanup complete: {total_snapshots} snapshots and "
+        f"{total_format_logs} format-change log rows removed"
+    )
+    print("=" * 80)
+
+
 def archive_channel_stats():
     """
     Main function to fetch and archive channel statistics
@@ -459,6 +526,7 @@ if __name__ == "__main__":
     print("=" * 80)
     print("MCS Stats Archive Service Started")
     print(f"Poll Interval: {POLL_INTERVAL} seconds ({POLL_INTERVAL/60} minutes)")
+    print(f"Retention: {RETENTION_DAYS} days")
     print(f"Database: {SQL_SERVER}/{SQL_DATABASE}")
     print("=" * 80)
     
@@ -468,6 +536,12 @@ if __name__ == "__main__":
         except Exception as e:
             print(f"ERROR in archive cycle: {e}")
             print("Will retry on next cycle...")
+
+        try:
+            cleanup_old_data()
+        except Exception as e:
+            print(f"ERROR in cleanup cycle: {e}")
+            print("Will retry cleanup on next cycle...")
         
         print(f"\nSleeping for {POLL_INTERVAL} seconds until next poll...")
         print(f"Next run at: {(datetime.now() + timedelta(seconds=POLL_INTERVAL)).strftime('%Y-%m-%d %H:%M:%S')}")
