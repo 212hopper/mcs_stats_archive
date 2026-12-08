@@ -16,6 +16,7 @@ services:
       - SQL_USERNAME=${SQL_USERNAME}
       - SQL_PASSWORD=${SQL_PASSWORD}
       - POLL_INTERVAL=${POLL_INTERVAL:-3600}
+      - RETENTION_DAYS=${RETENTION_DAYS:-30}
     logging:
       driver: "json-file"
       options:
