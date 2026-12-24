@@ -29,14 +29,41 @@ password = os.getenv('MCS_PASSWORD')
 if not username or not password:
     raise Exception("MCS_USERNAME and MCS_PASSWORD environment variables are required")
 
-# === SQL SERVER CONFIG ===
-SQL_SERVER = os.getenv('SQL_SERVER')
-SQL_DATABASE = os.getenv('SQL_DATABASE')
-SQL_USERNAME = os.getenv('SQL_USERNAME')
+# === SQL SERVER CONFIG (TAG user database; never master, never sa) ===
+FORBIDDEN_SQL_DATABASES = frozenset({"master", "model", "msdb", "tempdb"})
+
+
+def normalize_sql_server(server):
+    """ODBC/SQL Server uses a comma before the port (host,port), not a colon."""
+    if not server:
+        return server
+    server = server.strip()
+    if server.count(":") == 1:
+        host, port = server.rsplit(":", 1)
+        if port.isdigit():
+            rewritten = f"{host},{port}"
+            print(f"WARNING: SQL_SERVER used colon before port; rewriting to {rewritten}")
+            return rewritten
+    return server
+
+
+SQL_SERVER = normalize_sql_server(os.getenv('SQL_SERVER'))
+SQL_DATABASE = (os.getenv('SQL_DATABASE') or '').strip()
+SQL_USERNAME = (os.getenv('SQL_USERNAME') or '').strip()
 SQL_PASSWORD = os.getenv('SQL_PASSWORD')
 
-if not SQL_SERVER or not SQL_USERNAME or not SQL_PASSWORD:
-    raise Exception("SQL_SERVER, SQL_USERNAME, and SQL_PASSWORD environment variables are required")
+if not SQL_SERVER or not SQL_DATABASE or not SQL_USERNAME or not SQL_PASSWORD:
+    raise Exception(
+        "SQL_SERVER, SQL_DATABASE, SQL_USERNAME, and SQL_PASSWORD environment variables are required"
+    )
+
+if SQL_DATABASE.lower() in FORBIDDEN_SQL_DATABASES:
+    raise Exception(
+        f"SQL_DATABASE={SQL_DATABASE!r} is a system database. Use TAG (a user database), not master."
+    )
+
+if SQL_USERNAME.lower() == "sa":
+    raise Exception("SQL_USERNAME must not be sa. Use tag_sql (db_owner of TAG only).")
 
 # === POLL INTERVAL CONFIG ===
 POLL_INTERVAL = int(os.getenv('POLL_INTERVAL', '3600'))  # Default 3600 seconds (1 hour)
@@ -61,16 +88,30 @@ def get_jwt_exp(token):
         return 0
 
 
-# === Single DB connection function ===
-def get_db_connection():
-    return pyodbc.connect(
-        f'Driver={{ODBC Driver 18 for SQL Server}};'
-        f'Server={SQL_SERVER};'
-        f'Database={SQL_DATABASE};'
-        f'UID={SQL_USERNAME};'
-        f'PWD={SQL_PASSWORD};'
-        f'TrustServerCertificate=yes;'
+def build_connection_string():
+    return (
+        "Driver={ODBC Driver 18 for SQL Server};"
+        f"Server={SQL_SERVER};"
+        f"Database={SQL_DATABASE};"
+        f"UID={SQL_USERNAME};"
+        f"PWD={SQL_PASSWORD};"
+        "Encrypt=yes;"
+        "TrustServerCertificate=yes;"
     )
+
+
+def get_db_connection():
+    conn = pyodbc.connect(build_connection_string())
+    cursor = conn.cursor()
+    cursor.execute("SELECT DB_NAME(), SUSER_SNAME()")
+    db_name, login_name = cursor.fetchone()
+    if (db_name or "").lower() in FORBIDDEN_SQL_DATABASES or (login_name or "").lower() == "sa":
+        conn.close()
+        raise Exception(
+            f"Refusing session in system database or as sa "
+            f"(database={db_name!r}, login={login_name!r}). Connect to TAG as tag_sql."
+        )
+    return conn
 
 
 def get_token_columns(base_url):
@@ -252,7 +293,7 @@ def insert_channel_snapshot(cursor, channel, capture_time):
     
     # Insert main snapshot
     cursor.execute("""
-        INSERT INTO mcs_stats_ChannelSnapshots 
+        INSERT INTO dbo.mcs_stats_ChannelSnapshots 
         (CaptureDateTime, ChannelUUID, DeviceUUID, ChannelLabel, Timestamp, 
          AccessType, DefaultProfileUUID, DefaultProfileLabel, CPUUsed, 
          MemoryAllocated, MemoryUsed, HighestActiveSeverity, ActiveEventsCount)
@@ -280,7 +321,7 @@ def insert_channel_snapshot(cursor, channel, capture_time):
     # Insert receiver info
     for receiver in status.get('receivers', []):
         cursor.execute("""
-            INSERT INTO mcs_stats_ReceiverInfo 
+            INSERT INTO dbo.mcs_stats_ReceiverInfo 
             (SnapshotID, StreamType, ProgramNumber, URL, ProgramBitrate)
             VALUES (?, ?, ?, ?, ?)
         """, 
@@ -298,7 +339,7 @@ def insert_channel_snapshot(cursor, channel, capture_time):
         # Insert network info
         for network in receiver.get('networks', []):
             cursor.execute("""
-                INSERT INTO mcs_stats_NetworkInfo 
+                INSERT INTO dbo.mcs_stats_NetworkInfo 
                 (ReceiverID, SourceIP, SourcePort, NetworkName, PPS, IAT)
                 VALUES (?, ?, ?, ?, ?, ?)
             """,
@@ -317,7 +358,7 @@ def insert_channel_snapshot(cursor, channel, capture_time):
         
         if content_type == 'Video':
             cursor.execute("""
-                INSERT INTO mcs_stats_VideoComponents 
+                INSERT INTO dbo.mcs_stats_VideoComponents 
                 (SnapshotID, PID, ParentPID, ComponentIndex, Bitrate, Monitored,
                  Codec, Framerate, Resolution, GOPSize, AspectRatio, ColorFormat,
                  Colorspace, ProfileLevel, AFD, PTSInterval, PTSPCRGap, 
@@ -353,7 +394,7 @@ def insert_channel_snapshot(cursor, channel, capture_time):
             daily = loudness.get('daily', {})
             
             cursor.execute("""
-                INSERT INTO mcs_stats_AudioComponents 
+                INSERT INTO dbo.mcs_stats_AudioComponents 
                 (SnapshotID, PID, ParentPID, ComponentIndex, Bitrate, Monitored,
                  Codec, Language, Channels, Samplerate, PTSInterval, PTSPCRGap,
                  AudioStat, LoudnessIntegratedHourly, LoudnessLRAHourly, 
@@ -392,7 +433,7 @@ def insert_channel_snapshot(cursor, channel, capture_time):
         else:
             # Other components (PAT, PMT, SDT, etc.)
             cursor.execute("""
-                INSERT INTO mcs_stats_OtherComponents
+                INSERT INTO dbo.mcs_stats_OtherComponents
                 (SnapshotID, PID, ContentType, Bitrate, Monitored, ServiceName, ProviderName)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
@@ -430,14 +471,14 @@ def cleanup_old_data():
     try:
         while True:
             cursor.execute(f"""
-                DELETE TOP ({CLEANUP_BATCH_SIZE}) FROM mcs_stats_FormatChangeLog
+                DELETE TOP ({CLEANUP_BATCH_SIZE}) FROM dbo.mcs_stats_FormatChangeLog
                 WHERE DetectedAt < ?
                    OR SnapshotIDAfter IN (
-                       SELECT SnapshotID FROM mcs_stats_ChannelSnapshots
+                       SELECT SnapshotID FROM dbo.mcs_stats_ChannelSnapshots
                        WHERE CaptureDateTime < ?
                    )
                    OR SnapshotIDBefore IN (
-                       SELECT SnapshotID FROM mcs_stats_ChannelSnapshots
+                       SELECT SnapshotID FROM dbo.mcs_stats_ChannelSnapshots
                        WHERE CaptureDateTime < ?
                    )
             """, cutoff, cutoff, cutoff)
@@ -450,7 +491,7 @@ def cleanup_old_data():
 
         while True:
             cursor.execute(f"""
-                DELETE TOP ({CLEANUP_BATCH_SIZE}) FROM mcs_stats_ChannelSnapshots
+                DELETE TOP ({CLEANUP_BATCH_SIZE}) FROM dbo.mcs_stats_ChannelSnapshots
                 WHERE CaptureDateTime < ?
             """, cutoff)
             deleted = cursor.rowcount if cursor.rowcount and cursor.rowcount > 0 else 0
@@ -527,7 +568,7 @@ if __name__ == "__main__":
     print("MCS Stats Archive Service Started")
     print(f"Poll Interval: {POLL_INTERVAL} seconds ({POLL_INTERVAL/60} minutes)")
     print(f"Retention: {RETENTION_DAYS} days")
-    print(f"Database: {SQL_SERVER}/{SQL_DATABASE}")
+    print(f"Database: {SQL_SERVER}/{SQL_DATABASE} (login {SQL_USERNAME})")
     print("=" * 80)
     
     while True:
